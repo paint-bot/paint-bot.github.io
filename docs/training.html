@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teacher-Student Training | PAINT Reproduction Guide</title>
+  <meta name="description" content="Training the PAINT teacher with PPO and distilling it into a proprioceptive student with an intent estimator and KL regularization.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>Teacher-Student Training</h1>
+        <p class="lead">
+          Training has two stages. First, a privileged teacher that observes the true wrench is trained with
+          PPO. Then a student that only sees arm proprioception is trained with PPO, an intent estimator, and a
+          KL term that pulls its action distribution towards the frozen teacher's.
+        </p>
+
+        <h2 id="tasks">Tasks</h2>
+        <p>
+          Register two tasks on the same transport environment: a teacher task whose actor observes the teacher
+          observation, and a student task whose actor observes the student observation. Observation sizes, reward
+          weights and the simulation settings are on the <a href="environment.html">Transport Environment</a>
+          page.
+        </p>
+        <pre><code class="language-python"># legged_gym/envs/paint/paint_config.py
+class PaintCfg(LeggedRobotCfg):  # student task
+    class env(LeggedRobotCfg.env):
+        num_actions = 9
+        num_observations = ...  # TODO: student history size
+        num_privileged_obs = ...  # TODO: critic history size
+        episode_length_s = 10
+        teacher_mode = False
+
+    class terrain(LeggedRobotCfg.terrain):
+        ...  # TODO: rough terrain with curriculum
+
+    class control(LeggedRobotCfg.control):
+        ...  # TODO: arm PD gains, arm action scale 0.5, decimation 4
+
+    class rewards(LeggedRobotCfg.rewards):
+        class scales:
+            ...  # TODO: weights of Table I
+
+
+class PaintTeacherCfg(PaintCfg):  # teacher task
+    class env(PaintCfg.env):
+        num_observations = ...  # TODO: teacher history size
+        teacher_mode = True
+
+
+class PaintTeacherCfgPPO(LeggedRobotCfgPPO):
+    ...  # TODO: PPO settings below, 15k iterations
+
+
+class PaintCfgPPO(PaintTeacherCfgPPO):
+    ...  # TODO: PaintRunner, lambda_KL, teacher checkpoint path, 20k iterations
+
+
+# legged_gym/envs/__init__.py
+task_registry.register("paint_teacher", PaintEnv, PaintTeacherCfg(), PaintTeacherCfgPPO())
+task_registry.register("paint", PaintEnv, PaintCfg(), PaintCfgPPO())
+
+# legged_gym/utils/task_registry.py
+# TODO: in make_alg_runner, create the runner class named by train_cfg.runner_class_name</code></pre>
+
+        <h2 id="ppo-settings">PPO settings</h2>
+        <p>Both stages use the legged_gym PPO defaults with smaller networks:</p>
+        <table>
+          <tbody>
+            <tr><td>Actor, critic, estimator</td><td>MLP 128-128-128, ELU</td></tr>
+            <tr><td>Initial action std</td><td>1.0</td></tr>
+            <tr><td>Steps per environment per iteration</td><td>24</td></tr>
+            <tr><td>Learning epochs / mini-batches</td><td>5 / 4</td></tr>
+            <tr><td>Learning rate</td><td>1e&minus;3, adaptive (target KL 0.01)</td></tr>
+            <tr><td>&gamma; / &lambda;</td><td>0.99 / 0.95</td></tr>
+            <tr><td>Clip / value loss coefficient / entropy coefficient</td><td>0.2 / 1.0 / 0.01</td></tr>
+            <tr><td>Max gradient norm</td><td>1.0</td></tr>
+            <tr><td>Iterations</td><td>15k (teacher), 20k (student)</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="stage-1-teacher">Stage 1: privileged teacher</h2>
+        <p>
+          The teacher sees the true wrench, so the unmodified rsl_rl PPO trains it. It learns an admittance-like
+          mapping from the wrench to base and arm motion.
+        </p>
+        <pre><code class="language-bash">python legged_gym/scripts/train.py --task=paint_teacher --headless</code></pre>
+
+        <h2 id="stage-2-student">Stage 2: student with intent estimator</h2>
+        <p>
+          At each step the intent estimator maps the student's observation history <i>o<sub>t</sub></i> to an
+          estimated normalized wrench &#373;, and the student actor acts on [<i>o<sub>t</sub></i>, &#373;]. The
+          estimate is detached before it enters the actor, so policy gradients do not flow into the estimator.
+        </p>
+
+        <h3 id="intent-estimator">Intent estimator</h3>
+        <p>
+          An MLP with the same architecture as the actor (128-128-128, ELU). Its input is the student observation
+          history (144 values for <i>H</i> = 8) and its output the estimated wrench
+          &#946;<sup>est</sup> = [<i>F&#770;</i><sup>xy</sup>, <i>&Theta;&#770;</i><sup>yaw</sup>], expressed
+          normalized as <i>c</i>(<i>t</i>).
+        </p>
+
+        <h3 id="losses">Losses</h3>
+        <p>
+          The student maximizes the expected return while staying close to the frozen teacher, which sees the
+          teacher observation of the same transition (Eq. (8) and (9) of the paper):
+        </p>
+        <span class="math">max<sub><i>&theta;</i><sub>S</sub></sub> &nbsp;&#120124;[&Sigma;<sub><i>t</i></sub>
+          <i>&gamma;</i><sup><i>t</i></sup><i>r<sub>t</sub></i>] &minus; &lambda;<sub>KL</sub>
+          <i>J</i><sub>KL</sub>(<i>&theta;</i><sub>S</sub>), &nbsp;&nbsp;
+          <i>J</i><sub>KL</sub> = &#120124;[ <i>D</i><sub>KL</sub>(<i>&pi;</i><sub>S</sub>(&middot; |
+          <i>o</i><sub><i>t</i></sub>, &#373;<sub><i>t</i></sub>) &#8214; <i>&pi;</i><sub>T</sub>(&middot; |
+          <i>o</i><sup>T</sup><sub><i>t</i></sub>)) ]</span>
+        <p>
+          In practice <i>J</i><sub>KL</sub> is added to the PPO loss with weight &lambda;<sub>KL</sub> =
+          10<sup>&minus;6</sup>. Both policies are diagonal Gaussians, so the KL divergence has a closed form:
+        </p>
+        <span class="math"><i>D</i><sub>KL</sub>(<i>&pi;</i><sub>S</sub> &#8214; <i>&pi;</i><sub>T</sub>) =
+          &Sigma;<sub><i>i</i></sub> [ log(<i>&sigma;</i><sub>T,<i>i</i></sub> /
+          <i>&sigma;</i><sub>S,<i>i</i></sub>) + (<i>&sigma;</i><sub>S,<i>i</i></sub><sup>2</sup> +
+          (<i>&mu;</i><sub>S,<i>i</i></sub> &minus; <i>&mu;</i><sub>T,<i>i</i></sub>)<sup>2</sup>) /
+          (2<i>&sigma;</i><sub>T,<i>i</i></sub><sup>2</sup>) &minus; &frac12; ]</span>
+        <p>
+          The estimator is trained with the regression loss of Eq. (7), the squared error between the estimated
+          and the true force and torque. It has its own Adam optimizer (learning rate 1e&minus;3, not adapted)
+          and is updated on the same mini-batches.
+        </p>
+
+        <h3 id="changes-to-rsl-rl">Changes to rsl_rl</h3>
+        <ul>
+          <li><strong>Algorithm:</strong> extend PPO with the frozen teacher, the intent estimator and its
+            optimizer, the KL term, and the estimator regression.</li>
+          <li><strong>Storage:</strong> also store the teacher observation of every transition, so the teacher
+            can be queried and the true wrench read on each mini-batch.</li>
+          <li><strong>Runner:</strong> build the student actor-critic (input 144 + 3), the teacher (loaded from
+            the stage-1 checkpoint) and the estimator, pass the teacher observation from the environment to the
+            algorithm, and save the estimator with the policy.</li>
+        </ul>
+        <pre><code class="language-python"># rsl_rl/modules/intent_estimator.py
+class IntentEstimator(nn.Module):
+    def __init__(self, num_obs, num_out=3, hidden_dims=(128, 128, 128)):
+        super().__init__()
+        # TODO: MLP num_obs -&gt; hidden_dims -&gt; num_out with ELU
+
+    def forward(self, obs):
+        # TODO: return the estimated normalized wrench
+        ...
+
+
+# rsl_rl/algorithms/paint_ppo.py
+class PaintPPO(PPO):
+    def __init__(self, actor_critic, teacher, estimator, distill_coef, **kwargs):
+        super().__init__(actor_critic, **kwargs)
+        # TODO: keep the frozen teacher, the estimator and a separate Adam optimizer for it
+
+    def act(self, obs, teacher_obs, critic_obs):
+        # TODO: w_hat = estimator(obs), detached; act on [obs, w_hat] as in PPO.act
+        # TODO: also store teacher_obs in the transition
+        ...
+
+    def update(self):
+        # TODO: per mini-batch, as in PPO.update, plus:
+        #   - student distribution on [obs, w_hat.detach()],
+        #     teacher distribution on teacher_obs
+        #   - add lambda_KL * KL(student || teacher) to the PPO loss
+        #   - estimator step: MSE between w_hat and the true wrench (from teacher_obs)
+        ...
+
+
+# rsl_rl/storage/rollout_storage.py
+# TODO: add a teacher_observations buffer and return it from mini_batch_generator
+
+
+# rsl_rl/runners/paint_runner.py
+class PaintRunner(OnPolicyRunner):
+    def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
+        # TODO: student ActorCritic (input = student obs + 3), teacher ActorCritic
+        #       loaded from the stage-1 checkpoint, IntentEstimator, and PaintPPO
+        ...
+
+    def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        # TODO: as OnPolicyRunner.learn, passing extras["teacher_obs"] to alg.act
+        ...
+
+    # TODO: save and load the estimator together with the policy</code></pre>
+        <pre><code class="language-bash">python legged_gym/scripts/train.py --task=paint --headless</code></pre>
+
+        <div class="admonition attention">
+          <p class="admonition-title">Keep the teacher observation fixed</p>
+          <p>
+            The teacher network is rebuilt from the stage-2 environment, so the teacher observation (terms,
+            order and history length <i>H</i>) must be identical in both stages.
+          </p>
+        </div>
+
+        <h2 id="what-to-expect">What to expect</h2>
+        <ul>
+          <li>The base velocity converges to the wrench reference, and the mean episode length approaches the
+            full 500 steps.</li>
+          <li>The estimator loss is measured on the normalized wrench. Multiply by 40 N and 10 N&middot;m to read
+            it in physical units.</li>
+          <li>For reference, our student with <i>H</i> = 8 reaches these errors in simulation for 2 / 4 / 8 kg
+            payloads (Table II of the paper):</li>
+        </ul>
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th class="num">2 kg</th>
+              <th class="num">4 kg</th>
+              <th class="num">8 kg</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Linear tracking error (m/s)</td><td class="num">0.119</td><td class="num">0.135</td><td class="num">0.202</td></tr>
+            <tr><td>Angular tracking error (rad/s)</td><td class="num">0.105</td><td class="num">0.150</td><td class="num">0.252</td></tr>
+            <tr><td>Force estimation error (N)</td><td class="num">2.76</td><td class="num">3.47</td><td class="num">6.66</td></tr>
+            <tr><td>Torque estimation error (N&middot;m)</td><td class="num">0.57</td><td class="num">1.02</td><td class="num">2.59</td></tr>
+          </tbody>
+        </table>
+
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>

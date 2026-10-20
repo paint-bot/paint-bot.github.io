@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transport Environment | PAINT Reproduction Guide</title>
+  <meta name="description" content="The PAINT transport environment: payload asset, action space, interaction wrench generation, observations, rewards and randomization.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>Transport Environment</h1>
+        <p class="lead">
+          The transport environment extends legged_gym's <code>LeggedRobot</code>. The robot carries a payload
+          that is pulled by a simulated partner; the high-level policy has to infer this pull from its arm joints
+          and move accordingly. The same environment serves the teacher and the student; only the actor
+          observation differs.
+        </p>
+
+        <h2 id="robot-and-payload">Robot and payload</h2>
+        <ul>
+          <li>We use ANYmal D with a 6-DoF DynaArm. Any quadruped with a 6-DoF arm should work.</li>
+          <li>The payload is a rigid box with two handles, attached to the end-effector by a fixed joint. Keep it a separate rigid body with
+            <code>dont_collapse="true"</code>, so you can randomize its mass and apply the wrench to it.</li>
+          <li>The arm's default posture holds the payload in front of the base. Arm joints are position
+            controlled with PD gains <i>K<sub>p</sub></i> = 50, <i>K<sub>d</sub></i> = 4. Self-collisions are
+            enabled.</li>
+        </ul>
+
+        <h2 id="simulation-settings">Simulation settings</h2>
+        <table>
+          <tbody>
+            <tr><td>Physics time step</td><td>0.005 s</td></tr>
+            <tr><td>Decimation</td><td>4, so the policies run at 50 Hz (control <i>dt</i> = 0.02 s)</td></tr>
+            <tr><td>Episode length</td><td>10 s (500 control steps)</td></tr>
+            <tr><td>Terrain</td><td>Rough terrain from legged_gym's generator (slopes, stairs and discrete
+                obstacles), with the terrain curriculum</td></tr>
+            <tr><td>Environments</td><td>4096</td></tr>
+          </tbody>
+        </table>
+        <p>
+          On rough terrain the LL policy needs its height scan. The terrain curriculum should measure progress
+          against the wrench reference instead of legged_gym's velocity command.
+        </p>
+
+        <h2 id="action-space">Action space</h2>
+        <p>The high-level action <i>a</i> &isin; &#8477;<sup>9</sup> has two parts:</p>
+        <ul>
+          <li><i>a</i><sub>0:3</sub>: base command (<i>v<sub>x</sub></i>, <i>v<sub>y</sub></i>,
+            <i>&omega;<sub>z</sub></i>) for the frozen LL policy, after the
+            <a href="locomotion.html#command-interface">limits and deadband</a>. Not scaled.</li>
+          <li><i>a</i><sub>3:9</sub>: arm joint targets <i>q</i><sup>arm</sup><sub>des</sub> =
+            <i>q</i><sup>arm</sup><sub>0</sub> + 0.5 &middot; <i>a</i><sub>3:9</sub>.</li>
+        </ul>
+        <p>
+          At every control step, the processed base command goes to the LL policy, which returns the leg joint
+          targets. Leg and arm targets are held over the 4 physics steps and tracked by joint PD controllers. The
+          interaction wrench must be applied again before every physics step, because Isaac Gym clears applied
+          forces after each simulation step.
+        </p>
+
+        <h2 id="interaction-wrench">Interaction wrench generation</h2>
+        <p>
+          The partner is simulated by a planar wrench on the payload. At every reset we sample a normalized
+          target <i>c&#772;</i> = (<i>c&#772;<sub>x</sub></i>, <i>c&#772;<sub>y</sub></i>,
+          <i>c&#772;<sub>z</sub></i>) uniformly from [&minus;1, 1]<sup>3</sup>; with probability 0.02 the
+          episode gets zero wrench instead, so the robot also learns to stand still. Over the episode the wrench
+          follows a piecewise-linear profile <i>s</i>(<i>t</i>): 10% ramp-up, 80% hold, 10% ramp-down.
+        </p>
+        <span class="math"><i>c</i>(<i>t</i>) = <i>s</i>(<i>t</i>) <i>c&#772;</i>,
+          &nbsp;&nbsp; <i>F<sub>xy</sub></i> = <i>B<sub>F</sub></i> <i>c<sub>xy</sub></i>(<i>t</i>),
+          &nbsp;&nbsp; <i>&Theta;<sub>z</sub></i> = <i>B<sub>T</sub></i> <i>c<sub>z</sub></i>(<i>t</i>),
+          &nbsp;&nbsp; <i>B<sub>F</sub></i> = 40 N, &nbsp;<i>B<sub>T</sub></i> = 10 N&middot;m</span>
+        <p>
+          The wrench is defined in the base frame, rotated to the world frame and applied to the payload body
+          at every physics step. The normalized <i>c</i>(<i>t</i>) plays three roles: it is the teacher's privileged
+          observation, the intent estimator's regression target, and the velocity reference in the tracking
+          rewards (40 N corresponds to 1 m/s, 10 N&middot;m to 1 rad/s).
+        </p>
+        <p>
+          Domain randomization is also applied to the generated wrench. In our setup, a small periodic
+          disturbance acts on the end-effector to mimic the partner's hand motion: a vertical force 2 sin(2&pi;<i>t</i>) N and torques
+          sin(2&pi;<i>t</i> + &pi;/4) and sin(2&pi;<i>t</i> + &pi;/2) N&middot;m about the world <i>x</i> and
+          <i>y</i> axes, with <i>t</i> the time since the episode started.
+        </p>
+
+        <h2 id="observations">Observations</h2>
+        <p>
+          The student observes only arm proprioception over the last <i>H</i> control steps (Eq. (1) of the
+          paper), stacked from oldest to newest, flattened, and zero-filled at reset. <i>a</i><sup>arm</sup> is
+          the previous arm joint position command. The teacher additionally observes the current interaction
+          wrench (Eq. (2)). Teacher and student both use an asymmetric actor-critic, whose critic additionally
+          observes end-effector and payload position, velocity and acceleration. No observation normalization
+          is used.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Group</th>
+              <th>Contents</th>
+              <th class="num">Size (<i>H</i> = 8)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Student actor <i>o</i><sup>trans</sup></td>
+              <td><i>q</i><sup>arm</sup> (noise &plusmn;0.01), <i>q&#775;</i><sup>arm</sup> (noise &plusmn;1.5)
+                and the previous arm command <i>a</i><sup>arm</sup>, over <i>H</i> steps</td>
+              <td class="num">(6 + 6 + 6) &times; 8 = 144</td>
+            </tr>
+            <tr>
+              <td>Teacher actor <i>o</i><sup>T</sup></td>
+              <td><i>o</i><sup>trans</sup> plus the current wrench <i>o</i><sup>wrench</sup>, normalized as
+                <i>c</i>(<i>t</i>)</td>
+              <td class="num">144 + 3 = 147</td>
+            </tr>
+            <tr>
+              <td>Critic (both stages)</td>
+              <td>Teacher observation plus end-effector and payload position, velocity and acceleration</td>
+              <td class="num">&mdash;</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>
+          The student actor additionally receives the estimated wrench &#373; (3 values) from the intent estimator,
+          so its network input is 144 + 3 = 147. That concatenation happens in the algorithm, not in the
+          environment (see <a href="training.html">Training</a>). Arm joint positions are measured relative to
+          the default posture, and the noise values are bounds of uniform noise.
+        </p>
+        <p>
+          In the teacher task, the teacher observation is the actor input. In the student task, the student
+          observation is the actor input, and the teacher observation is passed alongside it so the algorithm
+          can query the teacher and read the true wrench.
+        </p>
+
+        <h2 id="rewards">Rewards</h2>
+        <p>
+          The rewards align the base motion with the wrench on the payload, like an admittance controller, while
+          keeping the arm still and the payload level. The tracking terms are
+        </p>
+        <span class="math"><i>r</i><sub>force</sub> = exp(&minus;&#8214;<i>F</i><sup>xy</sup><sub>force</sub> /
+          <i>B</i><sub>force</sub> &minus; <i>v</i><sup>xy</sup><sub>base</sub>&#8214;<sub>2</sub><sup>2</sup> /
+          <i>&sigma;</i><sub>force</sub>), &nbsp;&nbsp;
+          <i>r</i><sub>torque</sub> = exp(&minus;(<i>&Theta;</i><sup>yaw</sup><sub>torque</sub> /
+          <i>B</i><sub>torque</sub> &minus; <i>&omega;</i><sup>yaw</sup><sub>base</sub>)<sup>2</sup> /
+          <i>&sigma;</i><sub>torque</sub>)</span>
+        <p>and the payload height term is</p>
+        <span class="math"><i>r</i><sub>h</sub> = (max(0, <i>h</i><sub>min</sub> &minus;
+          <i>h</i><sup>p</sup><sub>base</sub>) + max(0, <i>h</i><sup>p</sup><sub>base</sub> &minus;
+          <i>h</i><sub>max</sub>))<sup>2</sup></span>
+        <p>
+          with <i>&sigma;</i><sub>force</sub> = <i>&sigma;</i><sub>torque</sub> = 0.25,
+          <i>B</i><sub>force</sub> = 40, <i>B</i><sub>torque</sub> = 10, <i>h</i><sub>min</sub> = 0.05 m and
+          <i>h</i><sub>max</sub> = 0.25 m. <i>v</i><sup>xy</sup><sub>base</sub> and
+          <i>&omega;</i><sup>yaw</sup><sub>base</sub> are the base linear velocity and yaw rate, and
+          <i>h</i><sup>p</sup><sub>base</sub> is the payload height, all in the base frame. Since
+          <i>F</i>/<i>B</i><sub>force</sub> = <i>c<sub>xy</sub></i> and
+          <i>&Theta;</i>/<i>B</i><sub>torque</sub> = <i>c<sub>z</sub></i>, the tracking terms compare the base
+          velocity directly with the normalized wrench.
+        </p>
+        <p>
+          The weights are those of Table I in the paper. Each weight is multiplied by the control interval
+          <i>dt</i> = 0.02 s, which is what legged_gym does with the reward scales in the config.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Reward term</th>
+              <th>Expression</th>
+              <th class="num">Weight (&times;<i>dt</i>)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Force tracking</td>
+              <td><i>r</i><sub>force</sub></td>
+              <td class="num">&minus;2.0 &times; 10<sup>&minus;2</sup></td>
+            </tr>
+            <tr>
+              <td>Torque tracking</td>
+              <td><i>r</i><sub>torque</sub></td>
+              <td class="num">&minus;1.0 &times; 10<sup>&minus;2</sup></td>
+            </tr>
+            <tr>
+              <td>Payload height</td>
+              <td><i>r</i><sub>h</sub></td>
+              <td class="num">&minus;3.0 &times; 10<sup>&minus;3</sup></td>
+            </tr>
+            <tr>
+              <td>Joint torque penalty</td>
+              <td>&Sigma;<sub><i>i</i></sub> <i>&tau;<sub>i</sub></i><sup>2</sup></td>
+              <td class="num">&minus;2.0 &times; 10<sup>&minus;9</sup></td>
+            </tr>
+            <tr>
+              <td>Joint DoF penalty</td>
+              <td>&Sigma;<sub><i>i</i></sub> <i>q&#775;<sub>i</sub></i><sup>2</sup> + 0.00025
+                <i>q&#776;<sub>i</sub></i><sup>2</sup></td>
+              <td class="num">&minus;2.0 &times; 10<sup>&minus;4</sup></td>
+            </tr>
+            <tr>
+              <td>Action penalty</td>
+              <td>&Sigma;<sub><i>i</i></sub> (<i>a<sub>t,i</sub></i> &minus;
+                <i>a<sub>t&minus;1,i</sub></i>)<sup>2</sup> + 0.5 <i>a<sub>t,i</sub></i><sup>2</sup></td>
+              <td class="num">&minus;2.0 &times; 10<sup>&minus;4</sup></td>
+            </tr>
+            <tr>
+              <td>Termination</td>
+              <td>&#120128;[terminated]</td>
+              <td class="num">&minus;50.0 / <i>dt</i></td>
+            </tr>
+            <tr>
+              <td>Arm posture penalty</td>
+              <td>&#8214;<i>q</i><sub>arm</sub> &minus; <i>q</i><sub>arm</sub><sup>default</sup>&#8214;<sub>2</sub>
+              </td>
+              <td class="num">&minus;3.0 &times; 10<sup>&minus;3</sup></td>
+            </tr>
+          </tbody>
+        </table>
+        <p>
+          The tracking terms use the wrench reference instead of legged_gym's velocity commands. The payload
+          height and the critic's end-effector terms need rigid-body states, which legged_gym does not acquire
+          by default.
+        </p>
+
+        <h2 id="terminations">Terminations</h2>
+        <ul>
+          <li>Base contact with the ground.</li>
+          <li>Time-out after 10 s. Time-outs are bootstrapped.</li>
+        </ul>
+
+        <h2 id="domain-randomization">Domain randomization</h2>
+        <table>
+          <tbody>
+            <tr><td>Payload mass</td><td>Uniform 0-10 kg, per environment</td></tr>
+            <tr><td>Base added mass</td><td>Uniform &minus;2 to 5 kg</td></tr>
+            <tr><td>Friction</td><td>Uniform 0-1.5</td></tr>
+            <tr><td>Initial state</td><td>Position &plusmn;1 m, yaw &plusmn;&pi;, base linear and angular velocity
+                uniform &plusmn;0.5</td></tr>
+            <tr><td>Observation noise</td><td>Arm joint positions &plusmn;0.01 rad, velocities &plusmn;1.5 rad/s
+                (student only)</td></tr>
+            <tr><td>End-effector disturbance</td><td>Periodic force and torques described
+                <a href="#interaction-wrench">above</a></td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="code-skeleton">Code skeleton</h2>
+        <p>
+          The environment is one class on top of <code>LeggedRobot</code>. Each TODO refers to a section of this
+          page.
+        </p>
+        <pre><code class="language-python"># legged_gym/envs/paint/paint_env.py
+class PaintEnv(LeggedRobot):
+    """Transport task, shared by the teacher task and the student task."""
+
+    def _init_buffers(self):
+        super()._init_buffers()
+        # TODO: load the exported low-level policy (TorchScript) and its leg-action buffer
+        # TODO: buffers for the wrench target, the current wrench c(t), external forces
+        #       and torques, and the student observation history
+        # TODO: acquire the rigid-body state tensor (payload and end-effector states)
+
+    def _process_rigid_body_props(self, props, env_id):
+        # TODO: base mass randomization (super) and payload mass ~ U(0, 10) kg
+        ...
+
+    def reset_idx(self, env_ids):
+        super().reset_idx(env_ids)
+        # TODO: resample the wrench target (zero with probability 0.02)
+        # TODO: clear the observation history and the low-level policy buffers
+
+    def step(self, actions):
+        # TODO: base command a[0:3] -&gt; limits and deadband -&gt; low-level policy
+        #       -&gt; leg joint targets
+        # TODO: arm joint targets = default + 0.5 * a[3:9]
+        # TODO: for each of the 4 physics steps: PD torques, apply the interaction wrench,
+        #       simulate
+        # TODO: post_physics_step(), then return obs, privileged obs, reward, reset, extras
+        ...
+
+    def _apply_interaction_wrench(self):
+        # TODO: c(t) = s(t) * target; force 40 * c_xy [N] and yaw torque 10 * c_z [N m]
+        #       in the base frame, rotated to the world frame, applied to the payload body
+        # TODO: add the periodic end-effector disturbance
+        ...
+
+    def compute_observations(self):
+        # TODO: push the student terms into the H-step history (Observations table)
+        # TODO: teacher = student history + current wrench;
+        #       critic = teacher observation + end-effector and payload states
+        # TODO: obs_buf = teacher or student observation (depending on the task),
+        #       privileged_obs_buf = critic, extras["teacher_obs"] = teacher observation
+        ...
+
+    def _update_terrain_curriculum(self, env_ids):
+        # TODO: as in LeggedRobot, with the wrench reference instead of the velocity command
+        ...
+
+    # Rewards (Table I). legged_gym provides torques and termination.
+    def _reward_force_tracking(self):  # TODO: r_force
+        ...
+
+    def _reward_torque_tracking(self):  # TODO: r_torque
+        ...
+
+    def _reward_payload_height(self):  # TODO: r_h
+        ...
+
+    def _reward_dof_penalty(self):  # TODO: joint DoF penalty
+        ...
+
+    def _reward_action_penalty(self):  # TODO: action penalty
+        ...
+
+    def _reward_arm_posture(self):  # TODO: arm posture penalty
+        ...</code></pre>
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>

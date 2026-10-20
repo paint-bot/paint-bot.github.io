@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evaluation &amp; Deployment | PAINT Reproduction Guide</title>
+  <meta name="description" content="Evaluating, exporting and deploying the PAINT student policy, including multi-robot teams.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>Evaluation &amp; Deployment</h1>
+        <p class="lead">
+          Only the intent estimator and the student actor are deployed, next to the low-level locomotion
+          controller. They need the arm joint states and nothing else: no force-torque sensor, payload pose or
+          partner tracking.
+        </p>
+
+        <h2 id="play-in-simulation">Play in simulation</h2>
+        <p>
+          In legged_gym's <code>play.py</code>, run the intent estimator on the observation history at every
+          step, append its output to the observation, and run the student actor on the result.
+        </p>
+
+        <h2 id="metrics">Metrics</h2>
+        <p>
+          The paper evaluates all methods with fixed payload masses of 2, 4 and 8 kg under the same wrench
+          profiles:
+        </p>
+        <ul>
+          <li><strong>Tracking error:</strong> mean &#8214;<i>c<sub>xy</sub></i> &minus;
+            <i>v<sub>xy</sub></i>&#8214; (m/s) and |<i>c<sub>z</sub></i> &minus; <i>&omega;<sub>z</sub></i>|
+            (rad/s), using the wrench as the velocity reference.</li>
+          <li><strong>Estimation error:</strong> mean absolute error between &#373; and <i>c</i>, scaled by 40 N
+            and 10 N&middot;m.</li>
+          <li><strong>End-effector force and torque:</strong> magnitude of the wrench the end-effector exerts on
+            the payload during steady-state transport. Lower means the robot yields to the partner instead of
+            resisting.</li>
+          <li><strong>Intent alignment:</strong> cosine similarity between the applied force and the
+            end-effector velocity, <i>F</i><sup>&#8868;</sup><i>v</i><sub>ee</sub> /
+            (&#8214;<i>F</i>&#8214; &#8214;<i>v</i><sub>ee</sub>&#8214;).</li>
+        </ul>
+
+        <h2 id="export">Export</h2>
+        <p>
+          Export the intent estimator and the student actor together as one TorchScript or ONNX module that
+          maps the observation history to the action. Also returning the estimated wrench is useful for logging:
+          multiplied by (40, 40, 10), it is the partner wrench in N and N&middot;m.
+        </p>
+
+        <h2 id="multi-robot-teams">Multi-robot teams</h2>
+        <p>
+          The single-agent student policy transfers to teams without retraining. Each robot runs its own copy on
+          its own proprioception, with no communication or central planner. The rigid shared payload combines the
+          leader's and the teammates' wrenches, and each robot perceives the result through its arm joints in the
+          same wrench space it was trained on.
+        </p>
+        <ul>
+          <li>In simulation, spawn several robots and one shared payload per environment, with each end-effector
+            holding the payload. We evaluated teams of 2 to 4 robots with 12-28 kg payloads of different shapes
+            (sofa, desk, barrel).</li>
+          <li>In the real world, a human leader and two robots carried an 8 kg long box.</li>
+        </ul>
+
+        <h2 id="other-embodiments">Other embodiments</h2>
+        <p>
+          The same formulation works for a quadruped without an arm. The high-level policy then observes a history
+          of leg joint states instead of arm joint states and outputs only the 3-D base command.
+        </p>
+
+        <h2 id="limitations">Limitations</h2>
+        <ul>
+          <li>The high-level policy has no exteroception. It follows the leader and does not avoid obstacles,
+            so walls or narrow passages can lead to collisions and falls if the leader does not steer away.</li>
+          <li>Intent is a planar wrench (<i>F<sub>x</sub></i>, <i>F<sub>y</sub></i>,
+            <i>&Theta;<sub>z</sub></i>). Lifting, tilting or full 6-D interaction is not modeled.</li>
+        </ul>
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>

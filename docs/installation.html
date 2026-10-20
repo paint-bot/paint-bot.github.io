@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Installation | PAINT Reproduction Guide</title>
+  <meta name="description" content="Installing Isaac Gym, legged_gym and rsl_rl for reproducing PAINT.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>Installation</h1>
+        <p class="lead">
+          PAINT is trained in Isaac Gym with legged_gym and rsl_rl. This page sets up the same software stack we
+          used.
+        </p>
+
+        <h2 id="requirements">Requirements</h2>
+        <ul>
+          <li>Ubuntu 20.04 or 22.04 (we used 22.04)</li>
+          <li>An NVIDIA GPU. 4096 environments fit on an RTX 3080 Ti (12 GB); reduce <code>--num_envs</code> for
+            smaller GPUs.</li>
+          <li>Conda, Python 3.8 (required by Isaac Gym Preview 4)</li>
+        </ul>
+
+        <h2 id="python-environment">1. Python environment</h2>
+        <pre><code class="language-bash">conda create -n paint python=3.8 -y
+conda activate paint
+pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cu118</code></pre>
+
+        <h2 id="isaac-gym">2. Isaac Gym Preview 4</h2>
+        <p>
+          Download Isaac Gym Preview 4 from <a href="https://developer.nvidia.com/isaac-gym" target="_blank"
+            rel="noopener noreferrer">NVIDIA</a>, then install its Python package:
+        </p>
+        <pre><code class="language-bash">tar -xzf IsaacGym_Preview_4_Package.tar.gz -C ~/paint_ws
+cd ~/paint_ws/isaacgym/python
+pip install -e .
+
+# Isaac Gym uses np.float, which was removed in numpy 1.24
+pip install "numpy&lt;1.24"
+
+# sanity check
+cd examples &amp;&amp; python 1080_balls_of_solitude.py</code></pre>
+
+        <div class="admonition note">
+          <p class="admonition-title">libpython3.8.so not found</p>
+          <p>
+            If importing <code>isaacgym</code> fails with
+            <code>ImportError: libpython3.8.so.1.0: cannot open shared object file</code>, put the conda
+            environment's libraries on the loader path:
+          </p>
+          <pre><code class="language-bash">export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH</code></pre>
+        </div>
+
+        <h2 id="rsl-rl">3. rsl_rl (v1.0.2)</h2>
+        <p>
+          legged_gym is written against rsl_rl <code>v1.0.2</code>. All algorithm changes in this guide
+          (intent estimator, teacher, KL distillation) are made on top of that version.
+        </p>
+        <pre><code class="language-bash">cd ~/paint_ws
+git clone https://github.com/leggedrobotics/rsl_rl.git
+cd rsl_rl &amp;&amp; git checkout v1.0.2 &amp;&amp; pip install -e .</code></pre>
+
+        <h2 id="legged-gym">4. legged_gym</h2>
+        <pre><code class="language-bash">cd ~/paint_ws
+git clone https://github.com/leggedrobotics/legged_gym.git
+cd legged_gym &amp;&amp; pip install -e .</code></pre>
+
+        <p>Check that a standard task trains before adding PAINT:</p>
+        <pre><code class="language-bash">python legged_gym/scripts/train.py --task=anymal_c_flat --headless --max_iterations=10</code></pre>
+
+        <h2 id="what-you-will-add">What you will add</h2>
+        <ul>
+          <li><strong>legged_gym:</strong> a robot description with the payload, a low-level locomotion task, and
+            a transport environment with a teacher task and a student task.</li>
+          <li><strong>rsl_rl:</strong> an intent estimator, a PPO variant with the estimator and the KL term to
+            the teacher, and a runner that builds the teacher, student and estimator.</li>
+        </ul>
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>

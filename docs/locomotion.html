@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Low-Level Locomotion | PAINT Reproduction Guide</title>
+  <meta name="description" content="The frozen low-level locomotion backbone used by PAINT and how to train a replacement in legged_gym.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>Low-Level Locomotion Policy</h1>
+        <p class="lead">
+          The low-level (LL) policy turns a planar base command (<i>v<sub>x</sub></i>, <i>v<sub>y</sub></i>,
+          <i>&omega;<sub>z</sub></i>) into leg joint targets. It must keep walking while the arm carries the
+          payload and the partner pulls on it. It is trained once and kept frozen while the transport policy is
+          trained.
+        </p>
+
+        <h2 id="what-we-used">What we used</h2>
+        <p>
+          We use the perceptive locomotion backbone of
+          <a href="https://doi.org/10.1109/LRA.2022.3143567" target="_blank" rel="noopener noreferrer">Ma et
+            al., RA-L 2022</a> for ANYmal D with an arm. It observes leg proprioception, a summary of the
+          predicted external wrenches on the base together with the current command and base twist, and a
+          height scan around the feet. This model is internal and not released, so you will need to train your
+          own backbone.
+        </p>
+
+        <div class="admonition attention">
+          <p class="admonition-title">Terrain robustness comes from this policy</p>
+          <p>
+            The transport policy is trained on rough terrain, so it learns to tolerate terrain-induced
+            disturbances. A weaker backbone still lets you reproduce the high-level training pipeline, but it
+            will limit transport on rough terrain.
+          </p>
+        </div>
+
+        <h2 id="training-a-replacement">Training a replacement in legged_gym</h2>
+        <p>
+          Any velocity-tracking policy that stays stable under arm loading works with the rest of the pipeline.
+          A practical choice is a legged_gym rough-terrain policy trained on the full robot model, including the
+          arm and payload:
+        </p>
+        <ol>
+          <li><strong>Robot.</strong> Load the same URDF as the transport task
+            (<a href="environment.html#robot-and-payload">robot with payload</a>). The policy outputs 12 leg
+            actions; the arm joints track their default carrying posture with a joint PD controller.</li>
+          <li><strong>Load robustness.</strong> Randomize the payload mass (0-10 kg), base mass and friction, push
+            the robot, and apply random horizontal forces (up to 40 N) and yaw torques (up to 10 N&middot;m) to
+            the payload, resampled within each episode. This mimics what the partner will do during transport.
+          </li>
+          <li><strong>Commands.</strong> Sample <i>v<sub>x</sub></i>, <i>v<sub>y</sub></i> &isin; [&minus;1, 1] m/s
+            and <i>&omega;<sub>z</sub></i> &isin; [&minus;1.5, 1.5] rad/s, which covers what the transport policy
+            sends after <a href="#command-interface">clipping</a>.</li>
+          <li><strong>Terrain.</strong> Use the legged_gym rough-terrain curriculum (slopes, stairs, discrete
+            obstacles).</li>
+        </ol>
+
+        <p>
+          Since legged_gym assumes one action per joint, let the locomotion policy output only the leg actions
+          and use only the leg joints in its observation. Check the joint order in <code>self.dof_names</code>,
+          since Isaac Gym orders joints by the URDF tree. After training, export the
+          policy as TorchScript (legged_gym's <code>play.py</code> with <code>EXPORT_POLICY = True</code>) so the
+          transport environment can load it.
+        </p>
+        <p>A minimal skeleton of the low-level task:</p>
+        <pre><code class="language-python"># legged_gym/envs/paint/paint_env.py
+class PaintLocoEnv(LeggedRobot):
+    """Low-level task: the policy drives the legs, the arm holds its carrying posture."""
+
+    def _compute_torques(self, actions):
+        # TODO: PD towards the default joint positions, with the scaled actions added
+        #       to the leg joints only
+        ...
+
+    def compute_observations(self):
+        # TODO: as LeggedRobot.compute_observations, with leg joints only, plus height scan
+        ...
+
+    def _process_rigid_body_props(self, props, env_id):
+        # TODO: randomize base and payload mass
+        #       (see Transport Environment &gt; Domain randomization)
+        ...
+
+    def step(self, actions):
+        # TODO: as LeggedRobot.step, with a random payload wrench before every physics step
+        ...</code></pre>
+
+        <h2 id="command-interface">Command interface</h2>
+        <p>
+          The first three actions of the transport policy are the base command (<i>v<sub>x</sub></i>,
+          <i>v<sub>y</sub></i>, <i>&omega;<sub>z</sub></i>). Before it reaches the LL policy, limit it to the
+          range the LL policy was trained on and add a small deadband, so that near-zero commands become zero.
+        </p>
+
+        <h2 id="using-it-in-the-transport-environment">Using it in the transport environment</h2>
+        <p>
+          The transport environment loads the exported LL policy and queries it once per control step (50 Hz).
+          Build its observation exactly as during locomotion training, with the velocity command replaced by the
+          processed base command. Keep the LL policy's own previous leg actions (and internal state, if any)
+          separate from the transport policy's, and reset them together with the environment.
+        </p>
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>

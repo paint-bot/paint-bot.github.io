@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Overview | PAINT Reproduction Guide</title>
+  <meta name="description"
+    content="How to reproduce PAINT (IEEE RA-L 2026) on top of legged_gym and rsl_rl.">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐱</text></svg>">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="assets/docs.js"></script>
+</head>
+
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div class="layout">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation"></nav>
+
+    <main class="main">
+      <article class="doc">
+        <h1>PAINT Reproduction Guide</h1>
+        <p class="lead">
+          This guide explains how to re-implement and train <strong>PAINT</strong>
+          (Partner-Agnostic Intent-Aware Cooperative Transport with Legged Robots, IEEE RA-L 2026)
+          on top of the open-source <a href="https://github.com/leggedrobotics/legged_gym" target="_blank"
+            rel="noopener noreferrer">legged_gym</a> and
+          <a href="https://github.com/leggedrobotics/rsl_rl" target="_blank" rel="noopener noreferrer">rsl_rl</a>
+          frameworks.
+        </p>
+
+        <div class="admonition attention">
+          <p class="admonition-title">Code availability</p>
+          <p>
+            We are unable to release our original training code because it is built on internal, private code
+            that cannot be made public. Instead, this guide provides guidance for reproducing PAINT based on the
+            public legged_gym and rsl_rl (<code>v1.0.2</code>) APIs.
+          </p>
+        </div>
+
+        <h2 id="method-at-a-glance">Method at a glance</h2>
+        <p>
+          PAINT is a hierarchical controller. A <strong>high-level (HL) transport policy</strong> observes only a
+          short history of arm joint states and infers the partner's intent as a planar interaction wrench
+          (force <i>F<sub>x</sub></i>, <i>F<sub>y</sub></i> and yaw torque <i>&Theta;<sub>z</sub></i>) applied to the
+          payload. From this it outputs a base velocity command and arm joint targets. A frozen, pretrained
+          <strong>low-level (LL) locomotion policy</strong> tracks the base command on uneven terrain. No
+          force-torque sensor or payload tracking is used.
+        </p>
+
+        <figure class="figure">
+          <svg viewBox="0 0 760 312" role="img"
+            aria-label="PAINT architecture: arm proprioception history feeds an intent estimator and the student high-level policy; the student outputs a base command to a frozen locomotion policy and arm joint targets to an arm PD controller. During training only, a teacher with the true wrench regularizes the student with a KL term, and the true wrench supervises the estimator.">
+            <defs>
+              <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7"
+                orient="auto-start-reverse">
+                <path class="d-head" d="M0,0 L10,5 L0,10 z" />
+              </marker>
+            </defs>
+
+            <!-- deployed path -->
+            <rect class="d-box" x="10" y="112" width="150" height="56" rx="8" />
+            <text class="d-text" x="85" y="136" text-anchor="middle">Arm proprioception</text>
+            <text class="d-text" x="85" y="154" text-anchor="middle">history (H steps)</text>
+
+            <rect class="d-box" x="200" y="112" width="130" height="56" rx="8" />
+            <text class="d-text" x="265" y="136" text-anchor="middle">Intent</text>
+            <text class="d-text" x="265" y="154" text-anchor="middle">estimator</text>
+
+            <rect class="d-box hl" x="370" y="112" width="140" height="56" rx="8" />
+            <text class="d-text" x="440" y="136" text-anchor="middle">Student HL</text>
+            <text class="d-text" x="440" y="154" text-anchor="middle">policy</text>
+
+            <rect class="d-box" x="580" y="62" width="170" height="56" rx="8" />
+            <text class="d-text" x="665" y="86" text-anchor="middle">LL locomotion policy</text>
+            <text class="d-text" x="665" y="104" text-anchor="middle">(pretrained, frozen)</text>
+
+            <rect class="d-box" x="580" y="166" width="170" height="48" rx="8" />
+            <text class="d-text" x="665" y="195" text-anchor="middle">Arm joint PD</text>
+
+            <path class="d-line" d="M160,140 L198,140" marker-end="url(#ah)" />
+            <path class="d-line" d="M330,140 L368,140" marker-end="url(#ah)" />
+            <text class="d-label" x="349" y="132" text-anchor="middle">ŵ</text>
+            <path class="d-line" d="M85,112 L85,92 L420,92 L420,110" marker-end="url(#ah)" />
+            <text class="d-label" x="250" y="85" text-anchor="middle">o<tspan dy="3" font-size="10">t</tspan><tspan dy="-3"> (concatenated with ŵ)</tspan></text>
+            <path class="d-line" d="M510,128 L545,128 L545,90 L578,90" marker-end="url(#ah)" />
+            <text class="d-label" x="665" y="52" text-anchor="middle">base command (v<tspan dy="3" font-size="10">x</tspan><tspan dy="-3">, v</tspan><tspan dy="3" font-size="10">y</tspan><tspan dy="-3">, ω</tspan><tspan dy="3" font-size="10">z</tspan><tspan dy="-3">)</tspan></text>
+            <path class="d-line" d="M510,152 L545,152 L545,190 L578,190" marker-end="url(#ah)" />
+            <text class="d-label" x="665" y="232" text-anchor="middle">6 arm joint targets</text>
+
+            <!-- training-only path -->
+            <rect class="d-box d-dashed" x="200" y="244" width="130" height="56" rx="8" />
+            <text class="d-text" x="265" y="268" text-anchor="middle">True wrench</text>
+            <text class="d-text" x="265" y="286" text-anchor="middle">(simulation)</text>
+
+            <rect class="d-box d-dashed" x="370" y="244" width="140" height="56" rx="8" />
+            <text class="d-text" x="440" y="268" text-anchor="middle">Teacher HL policy</text>
+            <text class="d-text" x="440" y="286" text-anchor="middle">(privileged)</text>
+
+            <path class="d-line d-dashed" d="M330,272 L368,272" marker-end="url(#ah)" />
+            <path class="d-line d-dashed" d="M265,244 L265,170" marker-end="url(#ah)" />
+            <text class="d-label" x="273" y="212">MSE</text>
+            <path class="d-line d-dashed" d="M440,244 L440,170" marker-end="url(#ah)" />
+            <text class="d-label" x="448" y="212">KL</text>
+          </svg>
+          <figcaption>Dashed parts exist only during training in simulation. At deployment the robot runs the
+            estimator, the student HL policy and the LL policy.</figcaption>
+        </figure>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th>Input</th>
+                <th>Output</th>
+                <th>Trained</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>LL locomotion policy</td>
+                <td>Leg proprioception, predicted base wrench, base command, height scan</td>
+                <td>12 leg joint targets</td>
+                <td>Beforehand, then frozen</td>
+              </tr>
+              <tr>
+                <td>Teacher HL policy</td>
+                <td>Arm history + true wrench</td>
+                <td>Base command (3) + arm targets (6)</td>
+                <td>Stage 1: PPO, 15k iterations</td>
+              </tr>
+              <tr>
+                <td>Intent estimator</td>
+                <td>Arm history</td>
+                <td>Estimated wrench ŵ (3)</td>
+                <td>Stage 2: regression to true wrench</td>
+              </tr>
+              <tr>
+                <td>Student HL policy</td>
+                <td>Arm history + ŵ</td>
+                <td>Base command (3) + arm targets (6)</td>
+                <td>Stage 2: PPO + KL to teacher, 20k iterations</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="reproduction-steps">Reproduction steps</h2>
+        <div class="cards">
+          <a class="card" href="installation.html"><strong>1. Installation</strong><span>Isaac Gym Preview 4,
+              legged_gym and rsl_rl v1.0.2.</span></a>
+          <a class="card" href="locomotion.html"><strong>2. Low-level locomotion</strong><span>Train or plug in a
+              velocity-tracking policy that carries the arm and payload.</span></a>
+          <a class="card" href="environment.html"><strong>3. Transport environment</strong><span>Payload asset,
+              wrench generation, observations, rewards.</span></a>
+          <a class="card" href="training.html"><strong>4. Teacher-student training</strong><span>Privileged
+              teacher, then student with intent estimator and KL.</span></a>
+          <a class="card" href="deployment.html"><strong>5. Evaluation &amp; deployment</strong><span>Metrics,
+              export, multi-robot teams.</span></a>
+        </div>
+
+        <h2 id="key-settings">Key settings</h2>
+        <div class="table-wrap">
+          <table>
+            <tbody>
+              <tr>
+                <td>Simulator</td>
+                <td>Isaac Gym Preview 4, 4096 parallel environments, one RTX 3080 Ti</td>
+              </tr>
+              <tr>
+                <td>Robot</td>
+                <td>ANYmal D with a 6-DoF DynaArm; payload rigidly attached to the end-effector</td>
+              </tr>
+              <tr>
+                <td>Control rate</td>
+                <td>50 Hz for HL and LL (physics <code>dt = 0.005 s</code>, decimation 4)</td>
+              </tr>
+              <tr>
+                <td>Episode length</td>
+                <td>10 s</td>
+              </tr>
+              <tr>
+                <td>Terrain</td>
+                <td>Rough terrain (slopes, stairs, discrete obstacles) for both LL and HL training</td>
+              </tr>
+              <tr>
+                <td>Networks</td>
+                <td>MLP 128-128-128 with ELU for actor, critic and intent estimator</td>
+              </tr>
+              <tr>
+                <td>History length</td>
+                <td><i>H</i> = 4 in the paper's main comparison, <i>H</i> = 8 for the best variant (0.02 s per step)</td>
+              </tr>
+              <tr>
+                <td>Interaction wrench</td>
+                <td>|<i>F<sub>x</sub></i>|, |<i>F<sub>y</sub></i>| &le; 40 N, |<i>&Theta;<sub>z</sub></i>| &le; 10 N&middot;m</td>
+              </tr>
+              <tr>
+                <td>Payload mass</td>
+                <td>Uniform 0-10 kg during training</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="citing">Citing</h2>
+        <p>If you use this guide or build on PAINT, please cite:</p>
+        <pre><code class="language-plaintext">@article{cao2026paint,
+  title={PAINT: Partner-Agnostic Intent-Aware Cooperative Transport With Legged Robots},
+  author={Cao, Zhihao and An, Tianxu and Li, Chenhao and Coros, Stelian and Hutter, Marco},
+  journal={IEEE Robotics and Automation Letters},
+  volume={11},
+  number={11},
+  pages={12312--12319},
+  year={2026},
+  doi={10.1109/LRA.2026.3730304}
+}</code></pre>
+        <p>
+          Please also cite <a href="https://github.com/leggedrobotics/legged_gym" target="_blank"
+            rel="noopener noreferrer">legged_gym</a> and
+          <a href="https://github.com/leggedrobotics/rsl_rl" target="_blank" rel="noopener noreferrer">rsl_rl</a>,
+          which this guide builds on.
+        </p>
+      </article>
+
+      <nav class="pager" id="pager" aria-label="Previous and next page"></nav>
+      <footer class="doc-footer">PAINT reproduction guide. Questions: please contact the corresponding author.</footer>
+    </main>
+
+    <aside class="toc" id="toc" aria-label="On this page"></aside>
+  </div>
+</body>
+
+</html>
